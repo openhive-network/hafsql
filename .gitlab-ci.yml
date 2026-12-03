@@ -1,9 +1,15 @@
 stages:
   - deploy
 
+# Runner trust (incident 2026-11-26): protected refs get RUNNER_TRUST=trusted from the
+# protected instance variable; everything else falls back to untrusted.
+variables:
+  RUNNER_TRUST: "untrusted"
+
 pages:
   stage: deploy
   image: node:latest
+  tags: [public-runner-docker, $RUNNER_TRUST]
   script:
     - npm install retypeapp --global
     - retype build
@@ -20,6 +26,7 @@ pages:
 upstream-sync:
   stage: deploy
   image: alpine:3.20
+  tags: [public-runner-docker, $RUNNER_TRUST]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $UPSTREAM_SYNC == "1"'
   variables:
