@@ -228,11 +228,6 @@ const grantSchemaAccess = async (forUser: string) => {
 	await grantUsageOnSchema('hafbe_bal', forUser)
 	await grantUsageOnSchema('hivemind_app', forUser)
 	await grantUsageOnSchema('reptracker_app', forUser)
-	await grantUsageOnSchema('btracker_endpoints', forUser)
-	await grantUsageOnSchema('hafah_endpoints', forUser)
-	await grantUsageOnSchema('hafbe_endpoints', forUser)
-	await grantUsageOnSchema('hivemind_endpoints', forUser)
-	await grantUsageOnSchema('reptracker_endpoints', forUser)
 	await query(
 		`GRANT SELECT ON ALL TABLES IN SCHEMA hafsql TO ${forUser};`,
 	)
@@ -266,12 +261,11 @@ const grantSchemaAccess = async (forUser: string) => {
 	// reptracker
 	await grantSelectToSchema('reptracker_app', 'tables', forUser)
 
-	// Grant usage on endpoint functions which are used by json/rest apis
-	await grantUsageToFunctions('btracker_endpoints', forUser)
-	await grantUsageToFunctions('hafah_endpoints', forUser)
-	await grantUsageToFunctions('hafbe_endpoints', forUser)
-	await grantUsageToFunctions('hivemind_endpoints', forUser)
-	await grantUsageToFunctions('reptracker_endpoints', forUser)
+	// The *_endpoints functions call the apps' private backend schemas and fail
+	// for these roles; the apps serve them over REST. Remove the old grants.
+	for (const schema of endpointSchemas) {
+		await revokeSchemaAccess(schema, forUser)
+	}
 }
 
 const grantSelectToSchema = async (
@@ -300,29 +294,22 @@ const grantSelectToSchema = async (
 	}
 }
 
-const grantUsageToFunctions = async (schema: string, forUser: string) => {
+const endpointSchemas = [
+	'btracker_endpoints',
+	'hafah_endpoints',
+	'hafbe_endpoints',
+	'hivemind_endpoints',
+	'reptracker_endpoints',
+]
+
+const revokeSchemaAccess = async (schema: string, forUser: string) => {
 	try {
 		await query(
-			`DO $$
-		DECLARE
-			r RECORD;
-		BEGIN
-			FOR r IN
-				SELECT n.nspname AS schema_name,
-					p.proname AS function_name,
-					pg_get_function_identity_arguments(p.oid) AS args
-				FROM pg_proc p
-				JOIN pg_namespace n ON n.oid = p.pronamespace
-				WHERE n.nspname = '${schema}'
-			LOOP
-				EXECUTE format('GRANT EXECUTE ON FUNCTION %I.%I(%s) TO ${forUser}',
-					r.schema_name, r.function_name, r.args);
-			END LOOP;
-		END
-		$$;`,
+			`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA ${schema} FROM ${forUser};`,
 		)
+		await query(`REVOKE USAGE ON SCHEMA ${schema} FROM ${forUser};`)
 	} catch {
-		// This can fail if other apps are not synced yet
+		// The schema doesn't exist when its app isn't installed
 	}
 }
 
