@@ -67,6 +67,8 @@ const usageSnapshotSql = (schema: string) =>
     COALESCE(SUM(s.calls), 0), COALESCE(SUM(s.total_exec_time), 0), COALESCE(SUM(s.rows), 0),
     (SELECT stats_reset FROM ${schema}.pg_stat_statements_info)
   FROM pg_roles r
-  LEFT JOIN ${schema}.pg_stat_statements s ON s.userid = r.oid AND s.query !~* '${housekeeping}'
+  -- toplevel: with track = all, statements nested in functions are counted again (time included in the caller)
+  LEFT JOIN ${schema}.pg_stat_statements s ON s.userid = r.oid AND s.toplevel
+    AND s.query !~* '${housekeeping}'
   WHERE r.rolname IN ('hafsql_user', '${publicUser.replaceAll("'", "''")}')
   GROUP BY r.rolname`
