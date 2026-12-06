@@ -65,6 +65,18 @@ export const setupTables = async () => {
     );`,
 	)
 
+	// Hourly cumulative pg_stat_statements totals - read through hafsql.usage_daily
+	await query(
+		`CREATE TABLE IF NOT EXISTS hafsql.usage_stats_table (
+      snapshot_at timestamptz NOT NULL,
+      source varchar NOT NULL,
+      calls int8 NOT NULL,
+      exec_ms float8 NOT NULL,
+      rows int8 NOT NULL,
+      stats_reset timestamptz
+    );`,
+	)
+
 	// Market Open Orders
 	await query(
 		`CREATE TABLE IF NOT EXISTS hafsql.market_open_orders_table (

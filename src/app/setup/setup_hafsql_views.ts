@@ -439,6 +439,34 @@ export const setupHafsqlViews = async () => {
 	await query(
 		'CREATE UNIQUE INDEX IF NOT EXISTS producer_rewards_producer_idx ON hafsql.producer_rewards (producer);',
 	)
+
+	// Daily usage of the public SQL user and the API from hourly cumulative snapshots.
+	// First snapshot has no baseline (0); a stats reset restarts the counters.
+	await query(`CREATE OR REPLACE VIEW hafsql.usage_daily
+  AS SELECT (snapshot_at AT TIME ZONE 'UTC')::date AS day,
+    source,
+    SUM(calls)::int8 AS queries,
+    round(SUM(exec_ms)::numeric / 3600000, 2) AS db_hours,
+    SUM(rows)::int8 AS rows
+  FROM (
+    SELECT snapshot_at, source,
+      CASE WHEN prev_calls IS NULL THEN 0 WHEN prev_reset IS DISTINCT FROM stats_reset THEN calls
+        ELSE GREATEST(calls - prev_calls, 0) END AS calls,
+      CASE WHEN prev_calls IS NULL THEN 0 WHEN prev_reset IS DISTINCT FROM stats_reset THEN exec_ms
+        ELSE GREATEST(exec_ms - prev_exec_ms, 0) END AS exec_ms,
+      CASE WHEN prev_calls IS NULL THEN 0 WHEN prev_reset IS DISTINCT FROM stats_reset THEN rows
+        ELSE GREATEST(rows - prev_rows, 0) END AS rows
+    FROM (
+      SELECT u.*,
+        lag(calls) OVER w AS prev_calls,
+        lag(exec_ms) OVER w AS prev_exec_ms,
+        lag(rows) OVER w AS prev_rows,
+        lag(stats_reset) OVER w AS prev_reset
+      FROM hafsql.usage_stats_table u
+      WINDOW w AS (PARTITION BY source ORDER BY snapshot_at)
+    ) s
+  ) d
+  GROUP BY 1, 2;`)
 }
 
 export const removeExtraViews = async () => {
@@ -466,6 +494,7 @@ export const removeExtraViews = async () => {
     hafsql.balances,
     hafsql.balances_history,
     hafsql.total_balances,
-    hafsql.haf_account_operations;`)
+    hafsql.haf_account_operations,
+    hafsql.usage_daily;`)
 	await query('DROP MATERIALIZED VIEW IF EXISTS hafsql.producer_rewards;')
 }

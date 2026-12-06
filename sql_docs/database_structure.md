@@ -79,3 +79,11 @@ ORDER BY b.vests DESC
 ```
 Rows are not sorted unless you add an `ORDER BY`.
 !!!
+
+## Usage statistics
+`hafsql.usage_daily` shows how much the node is used per UTC day. `source` is `sql` for the public SQL user and `api` for the REST API.
+It is built from hourly `pg_stat_statements` snapshots and excludes connection-pool housekeeping (`DISCARD ALL`, `SET ...`).
+Treat the numbers as a lower bound: rarely run queries can be evicted from `pg_stat_statements` before they are counted.
+```sql
+SELECT * FROM hafsql.usage_daily ORDER BY day DESC, source LIMIT 14
+```
