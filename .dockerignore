@@ -1,6 +1,8 @@
-node_modules
-npm-debug.log
-.vscode
-public
-retype.manifest
-.env
+# Allowlist: nothing enters the build context unless listed here
+# (keeps .git, .env, scripts and docs out of the image)
+*
+!src
+!deno.json
+!deno.lock
+!favicon.ico
+**/*_test.ts
