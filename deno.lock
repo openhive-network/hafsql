@@ -2,7 +2,7 @@
   "version": "5",
   "specifiers": {
     "jsr:@oak/commons@1": "1.0.1",
-    "jsr:@oak/oak@^17.2.0": "17.2.0",
+    "jsr:@oak/oak@^17.2.2": "17.2.2",
     "jsr:@std/assert@1": "1.0.19",
     "jsr:@std/bytes@1": "1.0.6",
     "jsr:@std/crypto@1": "1.1.0",
@@ -19,7 +19,7 @@
     "npm:@types/json-bigint@1.0.4": "1.0.4",
     "npm:@types/node@*": "24.2.0",
     "npm:@types/pg@*": "8.15.2",
-    "npm:big.js@^6.2.2": "6.2.2",
+    "npm:big.js@^7.0.1": "7.0.1",
     "npm:diff-match-patch@1.0.5": "1.0.5",
     "npm:json-bigint@1.0.0": "1.0.0",
     "npm:oa-parser@^0.0.3": "0.0.3",
@@ -39,8 +39,8 @@
         "jsr:@std/media-types"
       ]
     },
-    "@oak/oak@17.2.0": {
-      "integrity": "938537a92fc7922a46a9984696c65fb189c9baad164416ac3e336768a9ff0cd1",
+    "@oak/oak@17.2.2": {
+      "integrity": "e302b67753b8dca51da9d9c9244036cd95a1852ffa1c3dda857818b6e3066553",
       "dependencies": [
         "jsr:@oak/commons",
         "jsr:@std/assert",
@@ -112,8 +112,8 @@
         "pg-types@4.1.0"
       ]
     },
-    "big.js@6.2.2": {
-      "integrity": "sha512-y/ie+Faknx7sZA5MfGA2xKlu0GDv8RWrXGsmlteyJQ2lvoKv9GBK/fpRMc2qlSoBAgNxrixICFCBefIq8WCQpQ=="
+    "big.js@7.0.1": {
+      "integrity": "sha512-iFgV784tD8kq4ccF1xtNMZnXeZzVuXWWM+ERFzKQjv+A5G9HC8CY3DuV45vgzFFcW+u2tIvmF95+AzWgs6BjCg=="
     },
     "bignumber.js@9.1.2": {
       "integrity": "sha512-2/mKyZH9K85bzOEfhXDBFZTGd1CTs+5IHpeFQo9luiBG7hghdC851Pj2WAhb6E3R6b9tZj/XKhbg4fum+Kepug=="
@@ -244,11 +244,11 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@oak/oak@^17.2.0",
+      "jsr:@oak/oak@^17.2.2",
       "jsr:@std/dotenv@~0.225.8",
       "jsr:@std/semver@^1.0.8",
       "jsr:@tajpouria/cors@1.2.1",
-      "npm:big.js@^6.2.2",
+      "npm:big.js@^7.0.1",
       "npm:diff-match-patch@1.0.5",
       "npm:json-bigint@1.0.0",
       "npm:oa-parser@^0.0.3",

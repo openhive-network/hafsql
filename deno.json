@@ -19,11 +19,11 @@
 		"include": ["src/", "./*.ts"]
 	},
 	"imports": {
-		"@oak/oak": "jsr:@oak/oak@^17.2.0",
+		"@oak/oak": "jsr:@oak/oak@^17.2.2",
 		"@std/dotenv": "jsr:@std/dotenv@^0.225.8",
 		"@std/semver": "jsr:@std/semver@^1.0.8",
 		"@tajpouria/cors": "jsr:@tajpouria/cors@1.2.1",
-		"big.js": "npm:big.js@^6.2.2",
+		"big.js": "npm:big.js@^7.0.1",
 		"diff-match-patch": "npm:diff-match-patch@1.0.5",
 		"json-bigint": "npm:json-bigint@1.0.0",
 		"oa-parser": "npm:oa-parser@^0.0.3",
