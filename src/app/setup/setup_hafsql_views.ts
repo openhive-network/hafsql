@@ -122,8 +122,8 @@ export const setupHafsqlViews = async () => {
 
 	// Community Subs
 	await query(`CREATE OR REPLACE VIEW hafsql.community_subs
-  AS SELECT a.haf_id AS account_id,
-    b.haf_id AS community_id,
+  AS SELECT a.id AS account_id,
+    b.id AS community_id,
     a.name AS account_name,
     b.name AS community_name,
     hs.created_at,
@@ -134,8 +134,8 @@ export const setupHafsqlViews = async () => {
 
 	// Community Roles
 	await query(`CREATE OR REPLACE VIEW hafsql.community_roles
-  AS SELECT a.haf_id AS account_id,
-    b.haf_id  AS community_id,
+  AS SELECT a.id AS account_id,
+    b.id  AS community_id,
     a.name AS account_name,
     b.name AS community_name,
     hr.created_at,
@@ -148,8 +148,8 @@ export const setupHafsqlViews = async () => {
 
 	// Blacklists
 	await query(`CREATE OR REPLACE VIEW hafsql.blacklists
-  AS SELECT a.haf_id AS blacklister_id,
-    b.haf_id AS blacklisted_id,
+  AS SELECT a.id AS blacklister_id,
+    b.id AS blacklisted_id,
     x.block_num,
     a.name AS blacklister_name,
     b.name AS blacklisted_name
@@ -159,8 +159,8 @@ export const setupHafsqlViews = async () => {
 
 	// Mutes
 	await query(`CREATE OR REPLACE VIEW hafsql.mutes
-  AS SELECT a.haf_id AS muter_id,
-    b.haf_id AS muted_id,
+  AS SELECT a.id AS muter_id,
+    b.id AS muted_id,
     x.block_num,
     a.name AS muter_name,
     b.name AS muted_name
@@ -170,8 +170,8 @@ export const setupHafsqlViews = async () => {
 
 	// Blacklist Follows
 	await query(`CREATE OR REPLACE VIEW hafsql.blacklist_follows
-  AS SELECT a.haf_id AS account_id,
-    b.haf_id AS blacklist_id,
+  AS SELECT a.id AS account_id,
+    b.id AS blacklist_id,
     x.block_num,
     a.name AS account_name,
     b.name AS blacklist_name
@@ -181,8 +181,8 @@ export const setupHafsqlViews = async () => {
 
 	// Mute Follows
 	await query(`CREATE OR REPLACE VIEW hafsql.mute_follows
-  AS SELECT a.haf_id AS account_id,
-    b.haf_id AS mute_list_id,
+  AS SELECT a.id AS account_id,
+    b.id AS mute_list_id,
     x.block_num,
     a.name AS account_name,
     b.name AS mute_list_name
@@ -192,8 +192,8 @@ export const setupHafsqlViews = async () => {
 
 	// Follows
 	await query(`CREATE OR REPLACE VIEW hafsql.follows
-  AS SELECT a.haf_id AS follower_id,
-    ab.haf_id AS following_id,
+  AS SELECT a.id AS follower_id,
+    ab.id AS following_id,
     x.block_num,
     a.name as follower_name,
     ab.name AS following_name
@@ -204,7 +204,7 @@ export const setupHafsqlViews = async () => {
 	// Reblogs
 	await query(`CREATE OR REPLACE VIEW hafsql.reblogs
   AS SELECT
-    a.haf_id AS account_id,
+    a.id AS account_id,
     a."name" AS account_name,
     hr.post_id,
     b.name AS author,
@@ -232,7 +232,7 @@ export const setupHafsqlViews = async () => {
     ar.is_implicit,
     hafsql.parse_reputation(ar.reputation) as rep
     FROM reptracker_app.account_reputations ar
-    JOIN hivemind_app.hive_accounts a ON ar.account_id=a.haf_id;`)
+    JOIN hivemind_app.hive_accounts a ON ar.account_id=a.id;`)
 
 	// Accounts
 	await query(`CREATE OR REPLACE VIEW hafsql.accounts
