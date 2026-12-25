@@ -46,7 +46,7 @@ const fillMarket = async () => {
 }
 
 /**
- * Orders expire in 28 days at most (HIVE_MAX_LIMIT_ORDER_EXPIRATION), so the ones
+ * Since HF20 orders expire in 28 days at most (HIVE_MAX_LIMIT_ORDER_EXPIRATION), so the ones
  * created more than 30 days (864000 blocks) ago are already closed.
  * We only keep the newer orders and skip every order change before this block.
  */
