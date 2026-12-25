@@ -103,6 +103,9 @@ const getData = async (blockRange: number[]) => {
 // deno-lint-ignore no-explicit-any
 const insertData = async (data: any[], blockRange: number[]) => {
 	await transaction(async (client) => {
+		const buckets: Buckets = new Map(
+			bucketSizes.map((size) => [size, new Map()]),
+		)
 		for (const item of data) {
 			if (item.type === 'limitCreate') {
 				const {
@@ -216,12 +219,12 @@ const insertData = async (data: any[], blockRange: number[]) => {
 					(open_pays_symbol === 'HBD' && current_pays >= 1)
 				) {
 					// Fill buckets - used to draw charts
-					await fillBuckets(
+					addToBuckets(
+						buckets,
 						timestamp,
 						open_pays,
 						current_pays,
 						open_pays_symbol,
-						client,
 					)
 				}
 			}
@@ -234,57 +237,89 @@ const insertData = async (data: any[], blockRange: number[]) => {
 				)
 			}
 		}
+		await writeBuckets(buckets, client)
 		await updateLastBlockNum('market', blockRange[1], client)
 	})
 }
 
-const fillBuckets = async (
+const bucketSizes = ['5m', '30m', '1h', '4h', '1d', '1w', '4w']
+
+type Bucket = {
+	open: number
+	high: number
+	low: number
+	close: number
+	baseVol: number
+	quoteVol: number
+}
+// bucket size -> bucket start -> bucket
+type Buckets = Map<string, Map<string, Bucket>>
+
+// Trades must be added in op order - the first one opens and the last one closes the bucket
+const addToBuckets = (
+	buckets: Buckets,
 	timestamp: string,
 	open_pays: string,
 	current_pays: string,
 	open_pays_symbol: string,
-	client: customClient,
 ) => {
-	// Filling the buckets
-	const rate = open_pays_symbol === 'HBD'
-		? Number(open_pays) / Number(current_pays)
-		: Number(current_pays) / Number(open_pays)
-	const bucketSizes = ['5m', '30m', '1h', '4h', '1d', '1w', '4w']
-	const bucketStarts: string[] = []
-	bucketSizes.forEach((item) => {
-		bucketStarts.push(getBucketStart(new Date(timestamp), item))
-	})
-	for (let i = 0; i < bucketStarts.length; i++) {
-		const tableName = `hafsql.market_bucket_${bucketSizes[i]}_table`
-		const result = await client.query(
-			`SELECT high, low FROM ${tableName}
-				WHERE timestamp = $1`,
-			[bucketStarts[i]],
-		)
-		// base: hive & quote: hbd
-		let baseVol = Number(open_pays)
-		let quoteVol = Number(current_pays)
-		if (open_pays_symbol === 'HBD') {
-			baseVol = Number(current_pays)
-			quoteVol = Number(open_pays)
-		}
-		if (result.rows.length !== 0) {
-			const { high, low } = result.rows[0]
-			const newHigh = rate > Number(high) ? rate : Number(high)
-			const newLow = rate < Number(low) ? rate : Number(low)
-			const newClose = rate
-			await client.query(
-				`UPDATE ${tableName} SET high=$1, low=$2, close=$3, base_vol=base_vol+$4, quote_vol=quote_vol+$5
-					WHERE timestamp=$6`,
-				[newHigh, newLow, newClose, baseVol, quoteVol, bucketStarts[i]],
-			)
+	// base: hive & quote: hbd
+	let baseVol = Number(open_pays)
+	let quoteVol = Number(current_pays)
+	if (open_pays_symbol === 'HBD') {
+		baseVol = Number(current_pays)
+		quoteVol = Number(open_pays)
+	}
+	const rate = quoteVol / baseVol
+	for (const [size, sizeBuckets] of buckets) {
+		const start = getBucketStart(new Date(timestamp), size)
+		const bucket = sizeBuckets.get(start)
+		if (bucket) {
+			bucket.high = Math.max(bucket.high, rate)
+			bucket.low = Math.min(bucket.low, rate)
+			bucket.close = rate
+			bucket.baseVol += baseVol
+			bucket.quoteVol += quoteVol
 		} else {
-			await client.query(
-				`INSERT INTO ${tableName} (timestamp, open, high, low, close, base_vol, quote_vol)
-					VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-				[bucketStarts[i], rate, rate, rate, rate, baseVol, quoteVol],
-			)
+			sizeBuckets.set(start, {
+				open: rate,
+				high: rate,
+				low: rate,
+				close: rate,
+				baseVol,
+				quoteVol,
+			})
 		}
+	}
+}
+
+// Written once per batch - updating the same bucket on every trade piles up
+// dead rows that can't be cleaned up while there is a long running query
+const writeBuckets = async (buckets: Buckets, client: customClient) => {
+	for (const [size, sizeBuckets] of buckets) {
+		if (sizeBuckets.size === 0) {
+			continue
+		}
+		const rows = [...sizeBuckets.values()]
+		await client.query(
+			`INSERT INTO hafsql.market_bucket_${size}_table AS b
+				(timestamp, open, high, low, close, base_vol, quote_vol)
+				SELECT * FROM UNNEST($1::timestamptz[], $2::numeric[], $3::numeric[],
+					$4::numeric[], $5::numeric[], $6::numeric[], $7::numeric[])
+				ON CONFLICT (timestamp) DO UPDATE
+				SET high = GREATEST(b.high, EXCLUDED.high), low = LEAST(b.low, EXCLUDED.low),
+				close = EXCLUDED.close, base_vol = b.base_vol + EXCLUDED.base_vol,
+				quote_vol = b.quote_vol + EXCLUDED.quote_vol`,
+			[
+				[...sizeBuckets.keys()],
+				rows.map((bucket) => bucket.open),
+				rows.map((bucket) => bucket.high),
+				rows.map((bucket) => bucket.low),
+				rows.map((bucket) => bucket.close),
+				rows.map((bucket) => bucket.baseVol),
+				rows.map((bucket) => bucket.quoteVol),
+			],
+		)
 	}
 }
 
