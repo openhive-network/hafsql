@@ -1,5 +1,5 @@
 # --- Build stage: full Deno image (has a shell) to download and cache deps ---
-FROM denoland/deno:2.9.8@sha256:a0d88a7fcbd44f062cba2748e19df67d30290ad12aa203c7c1e0b12462c483f0 AS build
+FROM denoland/deno:2.9.10@sha256:1a0ab94dea00a082299e85063c19ffb821ab797f3c5f7539212a866bb1ebe34c AS build
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ COPY . .
 RUN deno cache src/main.ts
 
 # --- Runtime stage: distroless, no shell or package manager ---
-FROM denoland/deno:distroless-2.9.8@sha256:88882a0c54683c0953cdc26684e02111aa93c1f66e8c489900281ae4a3f5c8ad
+FROM denoland/deno:distroless-2.9.10@sha256:6dbefe5a83e0a8b626acc2feb4277f93dffa5970321cb60ff42134a1b3be3e2b
 
 WORKDIR /app
 # Deno writes its code cache to DENO_DIR at runtime, so the app user owns it.
