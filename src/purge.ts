@@ -21,6 +21,11 @@ export const purgeHafSQL = async () => {
 		},
 	)
 	await client.connect()
+	// Otherwise hived would build our indexes again
+	await client.query(
+		'DELETE FROM hafd.indexes_constraints WHERE index_constraint_name = ANY($1)',
+		[hiveIndexes.map((index) => index.name)],
+	)
 	print('Removing hafsql schema...')
 	await client.query('DROP SCHEMA IF EXISTS hafsql CASCADE;')
 	print('Removing indexes...')

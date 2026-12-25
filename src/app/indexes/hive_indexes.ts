@@ -3,26 +3,23 @@ import { opId } from '../helpers/operation_id.ts'
 import { print } from '../helpers/utils/print.ts'
 import { sleep } from '../helpers/utils/sleep.ts'
 
-export const createHiveIndexes = async () => {
+export const createHiveIndexes = async (isRetry = false) => {
 	try {
-		// Kill all running queries by hafsql
-		// We kill all the lingering index creations that are left behind
-		// when we terminate HafSQL while it's in the middle of index creation
-		await query(
-			`SELECT pg_cancel_backend(sa.pid) FROM pg_catalog.pg_stat_activity sa WHERE sa.application_name=$1 AND sa.query LIKE $2`,
-			['hafsql', 'CREATE%'],
-		)
+		// Kill the index creations and drops that are left behind when we
+		// terminate HafSQL in the middle of them
+		// Not on a retry - our own workers could be creating their indexes by then
+		if (!isRetry) {
+			await query(
+				`SELECT pg_cancel_backend(sa.pid) FROM pg_catalog.pg_stat_activity sa WHERE sa.application_name=$1 AND sa.query ~ $2`,
+				['hafsql', '^(CREATE|DROP INDEX)'],
+			)
+		}
 
 		// Wait for hivemind to reach live sync before creating any indexes.
 		// Index creation generates heavy IO that delays hivemind sync.
 		await waitForAppLive('hivemind_app')
 		print('[Indexes] Hivemind is in sync, proceeding with index creation...')
 
-		const invalidIndexes = await getInvalidIndexes()
-		for (const index of invalidIndexes) {
-			print(`[Indexes] Dropping invalid index ${index.schema}.${index.name}...`)
-			await query(`DROP INDEX CONCURRENTLY ${index.schema}.${index.name};`)
-		}
 		for (let i = 0; i < hiveIndexes.length; i++) {
 			const name = hiveIndexes[i].name
 			const params = hiveIndexes[i].params
@@ -44,14 +41,24 @@ export const createHiveIndexes = async () => {
 				}
 			}
 
-			const exists = await doesIndexExist(name)
-			if (exists) {
+			if (await doesIndexExist(name)) {
 				continue
 			}
 			const table = hiveIndexes[i].table || 'hafd.operations'
-			await query(
-				`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${table} ${params} ${condition};`,
-			)
+			// One at a time: keeps our order, and if hived restarts it builds the
+			// missing ones non-concurrently before going live
+			// IF NOT EXISTS is needed: we could ask again just as hived finishes, and
+			// hived drops the index when its CREATE INDEX fails
+			while (!(await doesIndexExist(name))) {
+				await dropInvalidIndexes()
+				await requestIndex(
+					name,
+					table,
+					`CREATE INDEX IF NOT EXISTS ${name} ON ${table} ${params} ${condition}`
+						.trim(),
+				)
+				await sleep(10000)
+			}
 			print(`[Indexes] Index ${name} done! ✅`)
 		}
 		print('[Indexes] All indexes have been created! ✅')
@@ -63,7 +70,29 @@ export const createHiveIndexes = async () => {
 			`[Indexes] Error during index creation: ${message}. Retrying in 10s...`,
 		)
 		await sleep(10000)
-		await createHiveIndexes()
+		await createHiveIndexes(true)
+	}
+}
+
+/**
+ * Ask hived to build an index on a HAF table - does nothing if already asked.
+ * hived builds the indexes of the other apps on the same tables, and two
+ * CREATE INDEX CONCURRENTLY on one table deadlock, so we can't build it ourselves.
+ */
+const requestIndex = async (name: string, table: string, command: string) => {
+	// No contexts: context 0 would make every HAF app wait for this index
+	// 'created' without a valid index means the index was lost, so ask again
+	const result = await query(
+		`INSERT INTO hafd.indexes_constraints AS ic
+			(table_name, index_constraint_name, command, is_constraint, is_index, is_foreign_key, contexts, status)
+			VALUES ($1, $2, $3, FALSE, TRUE, FALSE, '{}', 'missing')
+			ON CONFLICT (table_name, index_constraint_name) DO UPDATE
+			SET command = EXCLUDED.command, contexts = '{}', status = 'missing'
+			WHERE ic.status NOT IN ('missing', 'creating')`,
+		[table, name, command],
+	)
+	if (result.rowCount) {
+		print(`[Indexes] Waiting for hived to build index ${name}... ⏳`)
 	}
 }
 
@@ -85,15 +114,31 @@ export const doesIndexExist = async (name: string) => {
 	return result.rows[0].indisvalid
 }
 
-const getInvalidIndexes = async () => {
+/**
+ * Drop what failed index creations left behind.
+ * Skips the tables with an index creation in progress: the invalid index could
+ * be the one being built, and a waiting DROP would deadlock with that build.
+ */
+const dropInvalidIndexes = async () => {
 	const result = await query<{ nspname: string; relname: string }>(
 		`SELECT n.nspname, c.relname
 		FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n, pg_catalog.pg_index i
 		WHERE  (i.indisvalid = false OR i.indisready = false) AND
 			i.indexrelid = c.oid AND c.relnamespace = n.oid AND
-			c.relname LIKE 'hafsql_%'`,
+			c.relname LIKE 'hafsql_%' AND
+			NOT EXISTS (
+				SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p
+				WHERE p.relid = i.indrelid
+			) AND
+			NOT EXISTS (
+				SELECT 1 FROM hafd.indexes_constraints ic
+				WHERE ic.status = 'creating' AND to_regclass(ic.table_name) = i.indrelid
+			)`,
 	)
-	return result.rows.map((row) => ({ schema: row.nspname, name: row.relname }))
+	for (const { nspname, relname } of result.rows) {
+		print(`[Indexes] Dropping invalid index ${nspname}.${relname}...`)
+		await query(`DROP INDEX CONCURRENTLY IF EXISTS ${nspname}.${relname};`)
+	}
 }
 
 /**
@@ -250,6 +295,7 @@ export const hiveIndexes: {
 export const createHivemindIndexes = async () => {
 	try {
 		await waitForAppLive('hivemind_app')
+		await dropInvalidIndexes()
 		await query(
 			`CREATE INDEX CONCURRENTLY IF NOT EXISTS hafsql_last_update_rshares_idx ON hivemind_app.hive_votes USING btree (last_update, rshares);`,
 		)
