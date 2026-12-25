@@ -16,13 +16,14 @@ export interface CommentOp {
 	body: string
 	json_metadata: object
 }
-export interface CommentObj {
-	id: number
+export interface CommentObj extends RootAuthorPermlink {
+	id?: number
 	title: string
 	body: string
 	tags: string[]
 	metadata: object
 	deleted: boolean
+	last_edited?: string
 }
 
 export interface CustomJson {
@@ -46,18 +47,6 @@ export interface AuthorPermlink {
 
 export interface DeletedComment extends AuthorPermlink {
 	id: bigint
-}
-
-export interface EffectiveCommentVote extends AuthorPermlink {
-	pending_payout: number
-}
-
-export interface PaidComments extends DeletedComment {
-	payout: number
-	author_rewards: number
-	total_payout_value: number
-	curator_payout_value: number
-	beneficiary_payout_value: number
 }
 
 export interface RootAuthorPermlink {

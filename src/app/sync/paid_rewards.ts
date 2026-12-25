@@ -2,8 +2,7 @@ import { getBlockRange } from '../helpers/utils/get_block_range.ts'
 import { print } from '../helpers/utils/print.ts'
 import { sleep } from '../helpers/utils/sleep.ts'
 import { updateLastBlockNum } from '../helpers/utils/update_last_block_num.ts'
-import { PaidComments } from '../helpers/types.ts'
-import { query, transaction } from '../helpers/database.ts'
+import { transaction } from '../helpers/database.ts'
 
 let started = false
 // Run this file in a separate worker thread than the main application
@@ -33,55 +32,34 @@ export const syncRewards = async () => {
 const fillPaidRewards = async () => {
 	let blockRange = await getBlockRange('paid_rewards')
 	while (blockRange) {
-		const paidComments = await getPaidComments(blockRange)
-		await insertPaidRewards(paidComments, blockRange)
+		await insertPaidRewards(blockRange)
 		blockRange = await getBlockRange('paid_rewards')
 	}
 }
 
 // getBlockRange keeps this behind the comments sync
-const getPaidComments = async (blockRange: number[]) => {
-	const result = await query<PaidComments>(
-		`SELECT author, permlink, payout, author_rewards, total_payout_value, curator_payout_value, beneficiary_payout_value FROM hafsql.operation_comment_reward_table
-      WHERE id >= hafsql.first_op_id_from_block_num($1)
-      AND id <= hafsql.last_op_id_from_block_num($2)
-      ORDER BY id ASC`,
-		[blockRange[0], blockRange[1]],
-	)
-	return result.rows
-}
-
-const insertPaidRewards = async (
-	rewards: PaidComments[],
-	blockRange: number[],
-) => {
+const insertPaidRewards = async (blockRange: number[]) => {
 	try {
 		await transaction(async (client) => {
-			for (let i = 0; i < rewards.length; i++) {
-				const {
-					author,
-					permlink,
-					author_rewards,
-					beneficiary_payout_value,
-					curator_payout_value,
-					payout,
-					total_payout_value,
-				} = rewards[i]
-				await client.query(
-					`UPDATE hafsql.comments_table SET payout = payout + $1, author_rewards_hive = author_rewards_hive + $2,
-          author_rewards_hbd = author_rewards_hbd + $3, curation_rewards = curation_rewards + $4,
-          beneficiary_rewards = beneficiary_rewards + $5 WHERE author=$6 AND permlink=$7`,
-					[
-						payout,
-						author_rewards,
-						total_payout_value,
-						curator_payout_value,
-						beneficiary_payout_value,
-						author,
-						permlink,
-					],
-				)
-			}
+			// SUM - a comment can be paid more than once in a range
+			await client.query(
+				`UPDATE hafsql.comments_table c SET payout = c.payout + r.payout,
+					author_rewards_hive = c.author_rewards_hive + r.author_rewards,
+					author_rewards_hbd = c.author_rewards_hbd + r.total_payout_value,
+					curation_rewards = c.curation_rewards + r.curator_payout_value,
+					beneficiary_rewards = c.beneficiary_rewards + r.beneficiary_payout_value
+					FROM (SELECT author, permlink, SUM(payout) AS payout,
+						SUM(author_rewards) AS author_rewards,
+						SUM(total_payout_value) AS total_payout_value,
+						SUM(curator_payout_value) AS curator_payout_value,
+						SUM(beneficiary_payout_value) AS beneficiary_payout_value
+						FROM hafsql.operation_comment_reward_table
+						WHERE id >= hafsql.first_op_id_from_block_num($1)
+						AND id <= hafsql.last_op_id_from_block_num($2)
+						GROUP BY author, permlink) r
+					WHERE c.author = r.author AND c.permlink = r.permlink`,
+				[blockRange[0], blockRange[1]],
+			)
 			await updateLastBlockNum('paid_rewards', blockRange[1], client)
 		})
 		// deno-lint-ignore no-explicit-any
@@ -90,7 +68,7 @@ const insertPaidRewards = async (
 		if (e.message === 'deadlock detected') {
 			console.log('deadlock paid')
 			await sleep(5000)
-			return insertPaidRewards(rewards, blockRange)
+			return insertPaidRewards(blockRange)
 		} else {
 			print(e)
 			throw e

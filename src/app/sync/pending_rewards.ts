@@ -3,7 +3,7 @@ import { getLastBlockNum } from '../helpers/utils/get_last_block_num.ts'
 import { print } from '../helpers/utils/print.ts'
 import { sleep } from '../helpers/utils/sleep.ts'
 import { updateLastBlockNum } from '../helpers/utils/update_last_block_num.ts'
-import { AuthorPermlink, EffectiveCommentVote } from '../helpers/types.ts'
+import { AuthorPermlink } from '../helpers/types.ts'
 import { query, transaction } from '../helpers/database.ts'
 
 let started = false
@@ -26,20 +26,22 @@ export const syncRewards = async () => {
 	if (firstRun) {
 		firstRun = false
 	}
-	await resetPaidPosts()
-	await fillPendingRewards()
+	if (await fillPendingRewards()) {
+		await resetPaidPosts()
+	}
 	await sleep(intervalTime)
 	syncRewards()
 }
 
 // This starts syncing at the end of reindex near last week
+// Returns true when it has processed new blocks
 const fillPendingRewards = async () => {
 	// Find last paid post/comment
 	const lastPaid = await query<AuthorPermlink>(
 		'SELECT author, permlink FROM hafsql.operation_comment_payout_update_table ORDER BY id DESC LIMIT 1',
 	)
 	if (lastPaid.rows.length === 0) {
-		return
+		return false
 	}
 	// Get block_num of the last paid post
 	const startComment = await query<{ block_num: number }>(
@@ -50,52 +52,43 @@ const fillPendingRewards = async () => {
 	const commentsLastBlockNum = await getLastBlockNum('comments')
 	// wait for comments_table to sync first
 	if (cmBlockNum > commentsLastBlockNum) {
-		return
+		return false
 	}
 	let blockRange = await getBlockRange('pending_rewards')
 	if (!blockRange) {
-		return
+		return false
 	}
 	// start range should be higher than the last paid post
 	if (cmBlockNum > blockRange[0]) {
 		await updateLastBlockNum('pending_rewards', cmBlockNum)
 		blockRange = await getBlockRange('pending_rewards')
 		if (!blockRange) {
-			return
+			return false
 		}
 	}
 
 	while (blockRange) {
-		const effectiveVotes = await getEffectiveVotes(blockRange)
-		await insertPendingRewards(effectiveVotes, blockRange)
+		await insertPendingRewards(blockRange)
 		blockRange = await getBlockRange('pending_rewards')
 	}
+	return true
 }
 
 // getBlockRange keeps this behind the comments sync
-const getEffectiveVotes = async (blockRange: number[]) => {
-	const result = await query<EffectiveCommentVote>(
-		`SELECT author, permlink, pending_payout FROM hafsql.operation_effective_comment_vote_view
-      WHERE id >= hafsql.first_op_id_from_block_num($1)
-      AND id <= hafsql.last_op_id_from_block_num($2)
-      ORDER BY id ASC`,
-		[blockRange[0], blockRange[1]],
-	)
-	return result.rows
-}
-
-const insertPendingRewards = async (
-	rewards: EffectiveCommentVote[],
-	blockRange: number[],
-) => {
+const insertPendingRewards = async (blockRange: number[]) => {
 	try {
 		await transaction(async (client) => {
-			for (let i = 0; i < rewards.length; i++) {
-				await client.query(
-					'UPDATE hafsql.comments_table SET pending_payout_value=$1 WHERE author=$2 AND permlink=$3',
-					[rewards[i].pending_payout, rewards[i].author, rewards[i].permlink],
-				)
-			}
+			// Only the last vote on a comment matters
+			await client.query(
+				`UPDATE hafsql.comments_table c SET pending_payout_value = v.pending_payout
+					FROM (SELECT DISTINCT ON (author, permlink) author, permlink, pending_payout
+						FROM hafsql.operation_effective_comment_vote_view
+						WHERE id >= hafsql.first_op_id_from_block_num($1)
+						AND id <= hafsql.last_op_id_from_block_num($2)
+						ORDER BY author, permlink, id DESC) v
+					WHERE c.author = v.author AND c.permlink = v.permlink`,
+				[blockRange[0], blockRange[1]],
+			)
 			await updateLastBlockNum('pending_rewards', blockRange[1], client)
 		})
 		// deno-lint-ignore no-explicit-any
@@ -104,7 +97,7 @@ const insertPendingRewards = async (
 		if (e.message === 'deadlock detected') {
 			console.log('deadlock pending')
 			await sleep(5000)
-			return insertPendingRewards(rewards, blockRange)
+			return insertPendingRewards(blockRange)
 		} else {
 			print(e)
 			throw e
@@ -113,7 +106,7 @@ const insertPendingRewards = async (
 }
 
 // Set pending_payout_value = 0 on paid out posts
-// Every 3s
+// Every block (3s) on live sync
 const resetPaidPosts = async () => {
 	try {
 		const lastPaid = await query<AuthorPermlink>(

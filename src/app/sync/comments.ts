@@ -1,10 +1,10 @@
 import { DiffMatchPatch } from '../../deps.ts'
 import { print } from '../helpers/utils/print.ts'
 import {
+	AuthorPermlink,
 	CommentObj,
 	CommentOp,
 	DeletedComment,
-	RootAuthorPermlink,
 } from '../helpers/types.ts'
 import { sleep } from '../helpers/utils/sleep.ts'
 import { createCommentsIndexes } from '../indexes/hafsql_indexes.ts'
@@ -93,6 +93,9 @@ const effectiveDelete = `NOT EXISTS (
 	WHERE i.author = d.author AND i.permlink = d.permlink
 	AND hafd.operation_id_to_block_num(i.id) = hafd.operation_id_to_block_num(d.id))`
 
+// Ops applied per round of queries - limits the memory used by the bodies
+const chunkSize = 1000
+
 // Create a transaction then insert or update comments
 const insertComments = async (
 	comments: (CommentOp | DeleteOp)[],
@@ -100,15 +103,8 @@ const insertComments = async (
 ) => {
 	try {
 		await transaction(async (client) => {
-			for (const op of comments) {
-				if ('type' in op) {
-					await client.query(
-						'UPDATE hafsql.comments_table SET deleted=true WHERE author=$1 AND permlink=$2;',
-						[op.author, op.permlink],
-					)
-				} else {
-					await insertComment(op, client)
-				}
+			for (let i = 0; i < comments.length; i += chunkSize) {
+				await applyOps(comments.slice(i, i + chunkSize), client)
 			}
 			await updateLastBlockNum('comments', blockRange[1], client)
 		})
@@ -125,126 +121,211 @@ const insertComments = async (
 	}
 }
 
-const insertComment = async (comment: CommentOp, client: customClient) => {
-	const oldComment = await getComment(comment.author, comment.permlink, client)
-	if (oldComment !== null && !oldComment.deleted) {
-		// edited comments
-		await updateEditedComment(comment, oldComment, client)
-		return
-	}
-	if (oldComment !== null) {
-		// Re-posted after a delete - it is a new comment (new id, like hivemind)
-		await client.query('DELETE FROM hafsql.comments_table WHERE id=$1', [
-			oldComment.id,
-		])
-	}
-	// new comments
-	const tags = extractTags(comment.json_metadata)
-	// already validated in the view by hafsql.to_json()
-	const metadata = JSON.stringify(comment.json_metadata)
+// op is set on comments that are not in comments_table yet
+type CommentRow = CommentObj & { op?: CommentOp }
 
-	// Root of a post is itself
-	let rootAuthor = comment.author
-	let rootPermlink = comment.permlink
-	let category = comment.parent_permlink
-	if (
-		typeof comment.parent_author === 'string' &&
-		comment.parent_author.length > 0
-	) {
-		// if there is a parent, grab its roots
-		const result = await client.query<RootAuthorPermlink>(
-			`SELECT root_author, root_permlink, category
-				FROM hafsql.comments_table WHERE author=$1 and permlink=$2`,
-			[comment.parent_author, comment.parent_permlink],
+const commentKey = (author: string, permlink: string) => `${author}/${permlink}`
+
+// Load the rows the ops touch, apply the ops in order in memory, then write the result
+const applyOps = async (
+	ops: (CommentOp | DeleteOp)[],
+	client: customClient,
+) => {
+	const rows = await getRows(ops, client)
+	const removed: number[] = []
+	const changes = new Map<CommentRow, Partial<CommentObj>>()
+	for (const op of ops) {
+		const key = commentKey(op.author, op.permlink)
+		const row = rows.get(key)
+		if (!('type' in op) && (!row || row.deleted)) {
+			if (row) {
+				// Re-posted after a delete - it is a new comment (new id, like hivemind)
+				// Map keeps insertion order, so delete it to get its id in op order
+				rows.delete(key)
+				changes.delete(row)
+				if (row.id) {
+					removed.push(row.id)
+				}
+			}
+			rows.set(key, newComment(op, rows))
+			continue
+		}
+		if (!row) {
+			continue
+		}
+		const change = 'type' in op ? { deleted: true } : getEdit(op, row)
+		if (change) {
+			Object.assign(row, change)
+			if (row.id) {
+				changes.set(row, { ...changes.get(row), ...change })
+			}
+		}
+	}
+	if (removed.length > 0) {
+		await client.query(
+			'DELETE FROM hafsql.comments_table WHERE id = ANY($1::int[])',
+			[removed],
 		)
-		rootAuthor = result.rows[0].root_author
-		rootPermlink = result.rows[0].root_permlink
-		category = result.rows[0].category
+	}
+	await insertRows([...rows.values()].filter((row) => row.op), client)
+	await updateRows([...changes], client)
+}
+
+// Get the existing rows of the comments and their parents
+const getRows = async (
+	ops: (CommentOp | DeleteOp)[],
+	client: customClient,
+) => {
+	// true = needs the content, only the root is used from a parent
+	const keys = new Map<string, [string, string, boolean]>()
+	for (const op of ops) {
+		keys.set(commentKey(op.author, op.permlink), [op.author, op.permlink, true])
+	}
+	for (const op of ops) {
+		if (!('type' in op) && op.parent_author) {
+			const key = commentKey(op.parent_author, op.parent_permlink)
+			if (!keys.has(key)) {
+				keys.set(key, [op.parent_author, op.parent_permlink, false])
+			}
+		}
+	}
+	const params = [...keys.values()]
+	const result = await client.query<CommentRow & AuthorPermlink>(
+		`SELECT c.id, c.author, c.permlink, c.deleted, c.root_author, c.root_permlink, c.category,
+			CASE WHEN k.content THEN c.title END AS title,
+			CASE WHEN k.content THEN c.body END AS body,
+			CASE WHEN k.content THEN c.tags END AS tags,
+			CASE WHEN k.content THEN c.metadata END AS metadata
+			FROM UNNEST($1::text[], $2::text[], $3::bool[]) AS k (author, permlink, content)
+			JOIN hafsql.comments_table c ON c.author = k.author AND c.permlink = k.permlink`,
+		[
+			params.map((k) => k[0]),
+			params.map((k) => k[1]),
+			params.map((k) => k[2]),
+		],
+	)
+	return new Map<string, CommentRow>(
+		result.rows.map((row) => [commentKey(row.author, row.permlink), row]),
+	)
+}
+
+const newComment = (
+	op: CommentOp,
+	rows: Map<string, CommentRow>,
+): CommentRow => {
+	// Root of a post is itself, a reply has the root of its parent
+	const root = op.parent_author
+		? rows.get(commentKey(op.parent_author, op.parent_permlink))
+		: {
+			root_author: op.author,
+			root_permlink: op.permlink,
+			category: op.parent_permlink,
+		}
+	if (!root) {
+		throw new Error(
+			`Parent of @${op.author}/${op.permlink} is missing in comments_table`,
+		)
+	}
+	return {
+		op,
+		title: cleanString(op.title),
+		body: cleanString(op.body),
+		tags: extractTags(op.json_metadata),
+		// already validated in the view by hafsql.to_json()
+		metadata: op.json_metadata,
+		deleted: false,
+		root_author: root.root_author,
+		root_permlink: root.root_permlink,
+		category: root.category,
+	}
+}
+
+// Get the changed columns of an edited comment
+const getEdit = (op: CommentOp, row: CommentRow) => {
+	const change: Partial<CommentObj> = {}
+	const tags = extractTags(op.json_metadata)
+	if (tags.join() !== row.tags.join()) {
+		change.tags = tags
+	}
+	if (JSON.stringify(op.json_metadata) !== JSON.stringify(row.metadata)) {
+		change.metadata = op.json_metadata
+	}
+	if (row.body.length > 0 && row.body !== op.body) {
+		// A patch can cut an emoji in half - Postgres would store U+FFFD for it, and the
+		// next edit must be applied to what is stored
+		change.body = cleanString(patchBody(row.body, op.body)).toWellFormed()
+	}
+	// Empty title on edit means unchanged (same as hivemind)
+	if (op.title !== '' && op.title !== row.title) {
+		change.title = cleanString(op.title)
+	}
+	if (Object.keys(change).length === 0) {
+		return null
+	}
+	change.last_edited = op.timestamp
+	return change
+}
+
+const insertRows = async (rows: CommentRow[], client: customClient) => {
+	if (rows.length === 0) {
+		return
 	}
 	await client.query(
 		`INSERT INTO hafsql.comments_table
-      (title, body, tags, author, permlink, parent_author, parent_permlink, metadata, created, root_author, root_permlink, category)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+			(title, body, tags, author, permlink, parent_author, parent_permlink, metadata, created,
+			last_edited, deleted, root_author, root_permlink, category)
+			SELECT * FROM UNNEST($1::text[], $2::text[], $3::jsonb[], $4::text[], $5::text[],
+				$6::text[], $7::text[], $8::jsonb[], $9::timestamptz[],
+				$10::timestamptz[], $11::bool[], $12::text[], $13::text[], $14::text[])`,
 		[
-			cleanString(comment.title),
-			cleanString(comment.body),
-			JSON.stringify(tags),
-			comment.author,
-			comment.permlink,
-			comment.parent_author,
-			comment.parent_permlink,
-			metadata,
-			comment.timestamp,
-			rootAuthor,
-			rootPermlink,
-			category,
+			rows.map((row) => row.title),
+			rows.map((row) => row.body),
+			rows.map((row) => JSON.stringify(row.tags)),
+			rows.map((row) => row.op!.author),
+			rows.map((row) => row.op!.permlink),
+			rows.map((row) => row.op!.parent_author),
+			rows.map((row) => row.op!.parent_permlink),
+			rows.map((row) => JSON.stringify(row.metadata)),
+			rows.map((row) => row.op!.timestamp),
+			rows.map((row) => row.last_edited),
+			rows.map((row) => row.deleted),
+			rows.map((row) => row.root_author),
+			rows.map((row) => row.root_permlink),
+			rows.map((row) => row.category),
 		],
 	)
 }
 
-// Handle edited posts
-const updateEditedComment = async (
-	comment: CommentOp,
-	oldComment: CommentObj,
+// NULL = unchanged
+const updateRows = async (
+	changes: [CommentRow, Partial<CommentObj>][],
 	client: customClient,
 ) => {
-	const params: {
-		name: string
-		value: string | object
-	}[] = []
-	const tags = extractTags(comment.json_metadata)
-	const metadata = comment.json_metadata
-	if (tags.join() !== oldComment.tags.join()) {
-		params.push({ name: 'tags', value: JSON.stringify(tags) })
-	}
-	if (JSON.stringify(metadata) !== JSON.stringify(oldComment.metadata)) {
-		params.push({ name: 'metadata', value: JSON.stringify(metadata) })
-	}
-	const oldBody = oldComment.body
-	const newBody = comment.body
-	if (oldBody.length > 0 && oldBody !== newBody) {
-		const editedBody = patchBody(oldBody, newBody)
-		params.push({ name: 'body', value: cleanString(editedBody) })
-	}
-	// Empty title on edit means unchanged (same as hivemind)
-	if (comment.title !== '' && comment.title !== oldComment.title) {
-		params.push({ name: 'title', value: cleanString(comment.title) })
-	}
-	if (params.length < 1) {
+	if (changes.length === 0) {
 		return
 	}
-	params.push({ name: 'last_edited', value: comment.timestamp })
-
-	let addedQuery = ''
-	const queryParams: Array<string | object> = []
-	params.forEach((value, index) => {
-		addedQuery += `${value.name}=$${index + 1}`
-		queryParams.push(value.value)
-		if (index !== params.length - 1) {
-			addedQuery += `,`
-		}
-	})
 	await client.query(
-		`UPDATE hafsql.comments_table SET ${addedQuery}
-      WHERE id=${oldComment.id}`,
-		queryParams,
+		`UPDATE hafsql.comments_table c SET title = COALESCE(v.title, c.title),
+			body = COALESCE(v.body, c.body), tags = COALESCE(v.tags, c.tags),
+			metadata = COALESCE(v.metadata, c.metadata),
+			last_edited = COALESCE(v.last_edited, c.last_edited),
+			deleted = COALESCE(v.deleted, c.deleted)
+			FROM UNNEST($1::int[], $2::text[], $3::text[], $4::jsonb[], $5::jsonb[],
+				$6::timestamptz[], $7::bool[])
+				AS v (id, title, body, tags, metadata, last_edited, deleted)
+			WHERE c.id = v.id`,
+		[
+			changes.map(([row]) => row.id),
+			changes.map(([, change]) => change.title),
+			changes.map(([, change]) => change.body),
+			changes.map(([, change]) => change.tags && JSON.stringify(change.tags)),
+			changes.map(([, change]) =>
+				change.metadata && JSON.stringify(change.metadata)
+			),
+			changes.map(([, change]) => change.last_edited),
+			changes.map(([, change]) => change.deleted),
+		],
 	)
-}
-
-// Get comment from the comments_table
-const getComment = async (
-	author: string,
-	permlink: string,
-	client: customClient,
-) => {
-	const result = await client.query<CommentObj>(
-		'SELECT id, title, body, tags, metadata, deleted FROM hafsql.comments_table WHERE author=$1 AND permlink=$2',
-		[author, permlink],
-	)
-	if (result?.rowCount && result?.rowCount > 0) {
-		return result.rows[0]
-	}
-	return null
 }
 
 // Extract tags from metadata
@@ -257,7 +338,8 @@ const extractTags = (parsedJson: any) => {
 			if (Array.isArray(tags)) {
 				for (let i = 0; i < tags.length; i++) {
 					if (tags[i].length <= 24) {
-						temp.push(cleanString(tags[i]))
+						// Tags can be anything, e.g. [] - an empty one is kept as ''
+						temp.push(tags[i].length > 0 ? cleanString(tags[i]) : '')
 					}
 					if (i > 10) {
 						break
@@ -337,9 +419,7 @@ const repairRecreatedComments = async () => {
 						FROM hafsql.comments_table WHERE id = $1 FOR UPDATE`,
 					[row.id],
 				)).rows[0]
-				for (const op of ops.rows) {
-					await insertComment(op, client)
-				}
+				await applyOps(ops.rows, client)
 				await client.query(
 					`UPDATE hafsql.comments_table SET pending_payout_value = $3, payout = $4,
 						author_rewards_hive = $5, author_rewards_hbd = $6,
