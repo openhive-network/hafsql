@@ -38,13 +38,27 @@ const syncMarket = async () => {
 const fillMarket = async () => {
 	let blockRange = await getBlockRange('market')
 	while (blockRange) {
-		const data = await getData(blockRange)
-		await insertData(data, blockRange)
+		const ordersStart = await getOrdersStart()
+		const data = await getData(blockRange, ordersStart)
+		await insertData(data, blockRange, ordersStart)
 		blockRange = await getBlockRange('market')
 	}
 }
 
-const getData = async (blockRange: number[]) => {
+/**
+ * Orders expire in 28 days at most (HIVE_MAX_LIMIT_ORDER_EXPIRATION), so the ones
+ * created more than 30 days (864000 blocks) ago are already closed.
+ * We only keep the newer orders and skip every order change before this block.
+ */
+const getOrdersStart = async () => {
+	const headBlock = (await query<{ block_num: number }>(
+		`SELECT block_num FROM hafsql.haf_blocks ORDER BY block_num DESC LIMIT 1`,
+	)).rows[0].block_num
+	return headBlock - 864000
+}
+
+const getData = async (blockRange: number[], ordersStart: number) => {
+	const ordersRange = [Math.max(blockRange[0], ordersStart), blockRange[1]]
 	const limitCreate = await query(
 		`SELECT id, owner, orderid, amount_to_sell, min_to_receive, amount_to_sell_symbol, expiration,
 		hafsql.get_timestamp(id) AS timestamp, 'limitCreate' AS type
@@ -52,7 +66,7 @@ const getData = async (blockRange: number[]) => {
     WHERE id >= hafsql.first_op_id_from_block_num($1)
     AND id <= hafsql.last_op_id_from_block_num($2)
     ORDER BY id ASC`,
-		blockRange,
+		ordersRange,
 	)
 	const limitCreate2 = await query(
 		`SELECT id, owner, orderid, amount_to_sell, amount_to_sell_symbol, exchange_rate_base, exchange_rate_base_symbol,
@@ -61,16 +75,17 @@ const getData = async (blockRange: number[]) => {
     WHERE id >= hafsql.first_op_id_from_block_num($1)
     AND id <= hafsql.last_op_id_from_block_num($2)
     ORDER BY id ASC`,
-		blockRange,
+		ordersRange,
 	)
 	const fillOrder = await query(
 		`SELECT id, current_owner, open_owner, current_orderid, open_orderid, current_pays, open_pays,
-		open_pays_symbol, hafsql.get_timestamp(id) AS timestamp, 'fillOrder' AS type
+		open_pays_symbol, hafsql.get_timestamp(id) AS timestamp,
+		hafd.operation_id_to_block_num(id) >= $3 AS changes_orders, 'fillOrder' AS type
     FROM hafsql.operation_fill_order_table
     WHERE id >= hafsql.first_op_id_from_block_num($1)
     AND id <= hafsql.last_op_id_from_block_num($2)
     ORDER BY id ASC`,
-		blockRange,
+		[...blockRange, ordersStart],
 	)
 	const limitCancelled = await query(
 		`SELECT id, seller, orderid, 'limitCancelled' AS type
@@ -78,7 +93,7 @@ const getData = async (blockRange: number[]) => {
     WHERE id >= hafsql.first_op_id_from_block_num($1)
     AND id <= hafsql.last_op_id_from_block_num($2)
     ORDER BY id ASC`,
-		blockRange,
+		ordersRange,
 	)
 	// deno-lint-ignore no-explicit-any
 	let temp: any[] = []
@@ -100,9 +115,19 @@ const getData = async (blockRange: number[]) => {
 	return temp
 }
 
-// deno-lint-ignore no-explicit-any
-const insertData = async (data: any[], blockRange: number[]) => {
+const insertData = async (
+	// deno-lint-ignore no-explicit-any
+	data: any[],
+	blockRange: number[],
+	ordersStart: number,
+) => {
 	await transaction(async (client) => {
+		// getData skipped the ops that closed these, e.g. after a long downtime
+		await client.query(
+			`DELETE FROM hafsql.market_open_orders_table
+			WHERE timestamp < hafsql.get_timestamp($1::int4)`,
+			[ordersStart],
+		)
 		const buckets: Buckets = new Map(
 			bucketSizes.map((size) => [size, new Map()]),
 		)
@@ -175,42 +200,15 @@ const insertData = async (data: any[], blockRange: number[]) => {
 					open_pays,
 					open_pays_symbol,
 					timestamp,
+					changes_orders,
 				} = item
-				const openAmount = await client.query(
-					`SELECT amount FROM hafsql.market_open_orders_table
-					WHERE owner = $1 AND orderid = $2`,
-					[open_owner, open_orderid],
-				)
-				// If remaining amount is 0 then remove the orders, otherwise update them
-				if (Number(openAmount.rows[0].amount) - Number(open_pays) === 0) {
-					await client.query(
-						`DELETE FROM hafsql.market_open_orders_table
-						WHERE owner = $1 AND orderid = $2`,
-						[open_owner, open_orderid],
-					)
-				} else {
-					await client.query(
-						`UPDATE hafsql.market_open_orders_table SET amount = amount - $3
-						WHERE owner = $1 AND orderid = $2`,
-						[open_owner, open_orderid, open_pays],
-					)
-				}
-				const currentAmount = await client.query(
-					`SELECT amount FROM hafsql.market_open_orders_table
-					WHERE owner = $1 AND orderid = $2`,
-					[current_owner, current_orderid],
-				)
-				if (Number(currentAmount.rows[0].amount) - Number(current_pays) === 0) {
-					await client.query(
-						`DELETE FROM hafsql.market_open_orders_table
-						WHERE owner = $1 AND orderid = $2`,
-						[current_owner, current_orderid],
-					)
-				} else {
-					await client.query(
-						`UPDATE hafsql.market_open_orders_table SET amount = amount - $3
-						WHERE owner = $1 AND orderid = $2`,
-						[current_owner, current_orderid, current_pays],
+				if (changes_orders) {
+					await reduceOrder(open_owner, open_orderid, open_pays, client)
+					await reduceOrder(
+						current_owner,
+						current_orderid,
+						current_pays,
+						client,
 					)
 				}
 				// Skip trades below 1 HIVE as it results in inaccurate price representation
@@ -240,6 +238,28 @@ const insertData = async (data: any[], blockRange: number[]) => {
 		await writeBuckets(buckets, client)
 		await updateLastBlockNum('market', blockRange[1], client)
 	})
+}
+
+// Remove the order if it is fully filled, otherwise reduce its amount
+// Does nothing when the order was created before ordersStart
+const reduceOrder = async (
+	owner: string,
+	orderid: string,
+	pays: string,
+	client: customClient,
+) => {
+	const filled = await client.query(
+		`DELETE FROM hafsql.market_open_orders_table
+		WHERE owner = $1 AND orderid = $2 AND amount = $3`,
+		[owner, orderid, pays],
+	)
+	if (!filled.rowCount) {
+		await client.query(
+			`UPDATE hafsql.market_open_orders_table SET amount = amount - $3
+			WHERE owner = $1 AND orderid = $2`,
+			[owner, orderid, pays],
+		)
+	}
 }
 
 const bucketSizes = ['5m', '30m', '1h', '4h', '1d', '1w', '4w']
